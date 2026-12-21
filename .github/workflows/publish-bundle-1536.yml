@@ -1,151 +1,317 @@
-name: Publish bundle CI fixes
+name: Validate bundle PR on fork
+
 on:
-  push:
-    branches:
-      - transfer/bundle-1536
-  workflow_dispatch:
+   push:
+      branches:
+         - transfer/bundle-1536
+   workflow_dispatch:
+
 permissions:
-  contents: write
+   contents: read
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-      - name: Apply verified CI fix to existing draft branch
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch origin feat/key-bundles-1536
-          test "$(git rev-parse FETCH_HEAD)" = 0b3455ff469cd5ed8bc87b38141c463e13f64a53
-          git checkout -b bundle-ci-1536 FETCH_HEAD
-          git config user.name justkiki1
-          git config user.email 196842849+justkiki1@users.noreply.github.com
-          cat > /tmp/bundle-ci.patch <<'BUNDLE_CI_PATCH'
-          From 88f213d1b6b015ca4bacec68c77e8117a3b49aa9 Mon Sep 17 00:00:00 2001
-          From: justkiki1 <196842849+justkiki1@users.noreply.github.com>
-          Date: Mon, 21 Dec 2026 08:59:01 +0100
-          Subject: [PATCH] fix: satisfy migration and model reference checks
-          
-          ---
-           docs/architecture/data-model.md               | 50 ++++++++++++++++++-
-           .../migration.sql                             |  3 ++
-           src/middlewares/error.middleware.ts           |  2 +-
-           3 files changed, 53 insertions(+), 2 deletions(-)
-          
-          diff --git a/docs/architecture/data-model.md b/docs/architecture/data-model.md
-          index ab0a4e8..0811d13 100644
-          --- a/docs/architecture/data-model.md
-          +++ b/docs/architecture/data-model.md
-          @@ -2,7 +2,7 @@
-           
-           Generated from [prisma/schema](../../prisma/schema). Run `pnpm docs:data-model` to regenerate.
-           
-          -<!-- Schema SHA-256: eb906e8f0c2d3f59f3dc829c80230ff10a0c2bbbe3a4abc0d16c1b7dd2dc58c7 -->
-          +<!-- Schema SHA-256: af209d2dc814ceae33c6e364f9c522cedfb3f0759efd9e7a35278a7b1f9e6c51 -->
-           
-           ## Domains
-           
-          @@ -58,6 +58,7 @@ Generated from [prisma/schema](../../prisma/schema). Run `pnpm docs:data-model`
-           - [invoice.prisma](#invoiceprisma)
-           - [issuer-verification.prisma](#issuer-verificationprisma)
-           - [key-allowlist.prisma](#key-allowlistprisma)
-          +- [key-bundle.prisma](#key-bundleprisma)
-           - [key-collaboration.prisma](#key-collaborationprisma)
-           - [key-depth.prisma](#key-depthprisma)
-           - [key-export.prisma](#key-exportprisma)
-          @@ -2658,6 +2659,31 @@ Early-access allowlist entry for a creator key (#1246). Admins add entries indiv
-           - `@@unique([creatorId, address])`
-           - `@@index([creatorId])`
-           
-          +## key-bundle.prisma
-          +
-          +[Schema source](../../prisma/schema/key-bundle.prisma)
-          +
-          +### KeyBundle
-          +
-          +Off-chain bundle offer and its single atomic settlement transaction.
-          +
-          +| Field | Type | Attributes | Description |
-          +| --- | --- | --- | --- |
-          +| `id` | `String` | `@id @default(cuid())` |  |
-          +| `keyIds` | `String[]` |  |  |
-          +| `creatorWallet` | `String` |  |  |
-          +| `discountBps` | `Int` |  |  |
-          +| `expiryAt` | `DateTime` |  |  |
-          +| `status` | `String` | `@default("active")` |  |
-          +| `buyerWallet` | `String?` |  |  |
-          +| `txHash` | `String?` | `@unique` |  |
-          +| `purchasedAt` | `DateTime?` |  |  |
-          +| `createdAt` | `DateTime` | `@default(now())` |  |
-          +
-          +**Model attributes**
-          +
-          +- `@@index([status, expiryAt])`
-          +
-           ## key-collaboration.prisma
-           
-           [Schema source](../../prisma/schema/key-collaboration.prisma)
-          @@ -4595,6 +4621,28 @@ Cached account funding source: the account that issued the `create_account` oper
-           
-           [Schema source](../../prisma/schema/revenue.prisma)
-           
-          +### CreatorRevenueEvent
-          +
-          +Idempotent creator revenue ledger populated by indexers and confirmed claims.
-          +
-          +| Field | Type | Attributes | Description |
-          +| --- | --- | --- | --- |
-          +| `id` | `String` | `@id @default(cuid())` |  |
-          +| `wallet` | `String` |  |  |
-          +| `type` | `String` |  |  |
-          +| `amount` | `Decimal` | `@db.Decimal(30, 0)` |  |
-          +| `timestamp` | `DateTime` |  |  |
-          +| `txHash` | `String` |  |  |
-          +| `eventIndex` | `Int` | `@default(0)` |  |
-          +| `sources` | `Json?` |  |  |
-          +| `createdAt` | `DateTime` | `@default(now())` |  |
-          +
-          +**Model attributes**
-          +
-          +- `@@unique([txHash, eventIndex])`
-          +- `@@index([wallet, timestamp(sort: Desc), id(sort: Desc)])`
-          +- `@@map("creator_revenue_events")`
-          +
-           ### RevenueCycle
-           
-           One distribution cycle of the protocol revenue pool. Finalized (snapshot) when the cycle first ends and is read/claimed — kept as an audit trail of the fees aggregated into the pool for that window.
-          diff --git a/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql b/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
-          index 4781eac..8a51317 100644
-          --- a/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
-          +++ b/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
-          @@ -1,3 +1,6 @@
-          +SET lock_timeout = '5s';
-          +SET statement_timeout = '30s';
-          +
-           CREATE TABLE "KeyBundle" (
-               "id" TEXT NOT NULL,
-               "keyIds" TEXT[] NOT NULL,
-          diff --git a/src/middlewares/error.middleware.ts b/src/middlewares/error.middleware.ts
-          index db1fd50..666ed6f 100644
-          --- a/src/middlewares/error.middleware.ts
-          +++ b/src/middlewares/error.middleware.ts
-          @@ -187,7 +187,7 @@ export const errorHandler: ErrorRequestHandler = (
-              // Handle Prisma errors
-              if (err.code && err.code.startsWith('P')) {
-                 let status = 500;
-          -      let code = ErrorCode.INTERNAL_ERROR;
-          +      let code: ErrorCodeType = ErrorCode.INTERNAL_ERROR;
-                 let message = 'Internal server error';
-                 switch (err.code) {
-                    case 'P2002':
-          -- 
-          2.56.1
-          
-          BUNDLE_CI_PATCH
-          git am /tmp/bundle-ci.patch
-          git diff HEAD^ HEAD --check
-          git log -1 --format=fuller
-          git push origin HEAD:refs/heads/feat/key-bundles-1536
+   verify:
+      runs-on: ubuntu-latest
+
+      steps:
+         - name: Checkout
+           uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+
+         - name: Setup pnpm
+           uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+           with:
+              version: 10.6.5
+
+         - name: Setup Node.js
+           uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version-file: .nvmrc
+              cache: pnpm
+
+         - name: Install dependencies
+           run: pnpm install --frozen-lockfile
+
+         - name: Enforce pnpm lockfile only
+           run: sh ./scripts/check-no-package-lock.sh
+
+         - name: Generate Prisma client
+           run: pnpm exec prisma generate
+
+         - name: Check Prisma data model reference
+           run: pnpm docs:data-model --check
+
+         - name: Vesting calculation unit tests
+           run: pnpm test --runInBand --runTestsByPath src/modules/vesting/vesting.service.test.ts
+
+         - name: Bundle settlement tests
+           run: pnpm test --runInBand --runTestsByPath src/modules/bundles/bundle-settlement.test.ts
+
+         - name: Lint
+           run: pnpm lint
+
+         - name: Check import cycles and module boundaries
+           run: pnpm check:dependencies
+
+         - name: Check for unused dependencies
+           run: pnpm check:unused-dependencies
+
+         - name: Build
+           run: pnpm build
+
+         - name: Test email timestamps and reorg guard
+           run: >-
+              pnpm test --runInBand --runTestsByPath
+              src/utils/mail.utils.test.ts
+              src/modules/indexer/reorg-guard.service.test.ts
+
+         - name: Check OpenAPI spec is up to date
+           run: |
+              pnpm docs:generate
+              if [ -n "$(git status --porcelain -- docs/openapi.json)" ]; then
+                 echo "::error file=docs/openapi.json::docs/openapi.json is out of date. Run 'pnpm docs:generate' and commit the result."
+                 git --no-pager diff -- docs/openapi.json
+                 exit 1
+              fi
+
+   invoice-protocol:
+      runs-on: ubuntu-latest
+      services:
+         postgres:
+            image: postgres:16
+            env:
+               POSTGRES_USER: accesslayer
+               POSTGRES_PASSWORD: local-test-only
+               POSTGRES_DB: invoice_protocol_test
+            ports:
+               - 5432:5432
+            options: >-
+               --health-cmd "pg_isready -U accesslayer -d invoice_protocol_test"
+               --health-interval 5s
+               --health-timeout 5s
+               --health-retries 10
+      env:
+         DATABASE_URL: postgresql://accesslayer:local-test-only@localhost:5432/invoice_protocol_test
+         RUN_INVOICE_PROTOCOL_INTEGRATION: '1'
+         PUPPETEER_SKIP_DOWNLOAD: '1'
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+         - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+           with:
+              version: 10.6.5
+         - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version-file: .nvmrc
+              cache: pnpm
+         - run: pnpm install --frozen-lockfile
+         - run: pnpm exec prisma generate
+         - name: Create disposable test schema
+           run: pnpm exec prisma db push --skip-generate
+         - name: Invoice protocol database and HTTP integration
+           run: pnpm test --runInBand --testPathPatterns=invoice-protocol --globals='{"ts-jest":{"isolatedModules":true}}'
+
+   loadtest:
+      runs-on: ubuntu-latest
+      services:
+         postgres:
+            image: postgres:16
+            env:
+               POSTGRES_USER: accesslayer
+               POSTGRES_PASSWORD: local-test-only
+               POSTGRES_DB: accesslayer_loadtest
+            ports:
+               - 5432:5432
+            options: >-
+               --health-cmd "pg_isready -U accesslayer -d accesslayer_loadtest"
+               --health-interval 5s
+               --health-timeout 5s
+               --health-retries 10
+         redis:
+            image: redis:7-alpine
+            ports:
+               - 6379:6379
+            options: >-
+               --health-cmd "redis-cli ping"
+               --health-interval 5s
+               --health-timeout 5s
+               --health-retries 10
+      env:
+         DATABASE_URL: postgresql://accesslayer:local-test-only@localhost:5432/accesslayer_loadtest
+         REDIS_URL: redis://localhost:6379
+         PORT: 3000
+         NODE_ENV: test
+         MODE: test
+         DISABLE_RATE_LIMIT: 'true'
+         QUERY_COST_BUDGET: 10000000
+         QUERY_COST_ADMIN_WALLETS: GCFIRY65OQE7DFP5KLNS2PF2LVZMUZYJX4OZIEQ36N2IQANUB5XVYOJR
+         ENABLE_REDIS_CACHE: 'true'
+         JWT_SECRET: accesslayer_default_development_jwt_secret_key_32_bytes
+         JWT_ISSUER: accesslayer-server
+         ENABLE_REQUEST_LOGGING: 'false'
+         PUPPETEER_SKIP_DOWNLOAD: '1'
+         GMAIL_USER: test@example.com
+         GMAIL_APP_PASSWORD: test-password
+         GOOGLE_CLIENT_ID: test-google-client-id
+         GOOGLE_CLIENT_SECRET: test-google-client-secret
+         BACKEND_URL: http://localhost:3000
+         FRONTEND_URL: http://localhost:5173
+         PUBLIC_SITE_URL: http://localhost:5173
+         CLOUDINARY_CLOUD_NAME: test-cloud
+         CLOUDINARY_API_KEY: test-api-key
+         CLOUDINARY_API_SECRET: test-api-secret
+         PAYSTACK_SECRET_KEY: test-paystack-secret
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+
+         - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+           with:
+              version: 10.6.5
+
+         - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version-file: .nvmrc
+              cache: pnpm
+
+         - run: pnpm install --frozen-lockfile
+
+         - run: pnpm exec prisma generate
+
+         - name: Push database schema
+           run: pnpm exec prisma db push --skip-generate
+
+         - name: Seed database (10,000 keys, 100,000 trades)
+           run: pnpm exec ts-node --transpile-only loadtest/seed.ts
+
+         - name: Verify seed idempotency
+           run: pnpm exec ts-node --transpile-only loadtest/seed.ts
+
+         - name: Setup k6
+           uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1
+
+         - name: Build and start application server
+           run: |
+              pnpm build
+              node dist/server.js > server.log 2>&1 &
+              SERVER_PID=$!
+              for i in {1..30}; do
+                 if curl -sf http://localhost:3000/api/v1/health > /dev/null; then
+                    echo "Server is ready"
+                    break
+                 fi
+                 echo "Waiting for server to start ($i)..."
+                 sleep 1
+              done
+              if ! kill -0 $SERVER_PID 2>/dev/null; then
+                 echo "Server process terminated unexpectedly. Server log:"
+                 cat server.log
+                 exit 1
+              fi
+
+         - name: Run k6 smoke profile
+           run: pnpm run loadtest:smoke
+
+         - name: Upload k6 summary report
+           if: always()
+           uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+           with:
+              name: k6-loadtest-summary
+              path: loadtest-summary.json
+              if-no-files-found: warn
+
+   error-catalog:
+      runs-on: ubuntu-latest
+
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              repository: accesslayerorg/accesslayer-contracts
+              # Keep this aligned with the latest sourceCommit in error-catalog.json.
+              ref: 6d42d493f5c9a270af5eae555a74d0b1a00de74b
+              path: contracts-src
+
+         - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+           with:
+              version: 10.6.5
+
+         - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version-file: .nvmrc
+              cache: pnpm
+
+         - run: pnpm install --frozen-lockfile
+
+         # Fails when error-catalog.json is stale or when a contract error has
+         # no doc comment and is not in scripts/error-catalog-baseline.json (#1326).
+         - name: Verify contract error catalog
+           run: pnpm exec ts-node --transpile-only scripts/build-error-catalog.ts --contracts-dir contracts-src --check
+
+   contract-event-fixtures:
+      # Fails when an event of the pinned contracts revision changed, or when an
+      # event is neither handled by the server nor listed as ignored (#1495).
+      # Update the pin as described in docs/contract-event-fixtures.md.
+      runs-on: ubuntu-latest
+
+      steps:
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+
+         - name: Read pinned contracts revision
+           id: pin
+           run: echo "sha=$(tr -d '[:space:]' < contracts-revision.txt)" >> "$GITHUB_OUTPUT"
+
+         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              repository: accesslayerorg/accesslayer-contracts
+              ref: ${{ steps.pin.outputs.sha }}
+              path: contracts-src
+
+         - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version: 20
+
+         - name: Check contract event fixtures
+           run: node scripts/check-event-fixtures.cjs --contracts-dir contracts-src --check
+
+   migration-safety:
+      # Checks only migrations added or changed by the pull request against the
+      # base branch. See docs/migrations.md (#1344).
+      runs-on: ubuntu-latest
+
+      steps:
+         - name: Checkout
+           uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+           with:
+              fetch-depth: 0
+              ref: 270119ffe2c0ce7384815a931bd4962c1dbba6a0
+              persist-credentials: false
+
+         - name: Setup pnpm
+           uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+           with:
+              version: 10.6.5
+
+         - name: Setup Node.js
+           uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+           with:
+              node-version-file: .nvmrc
+              cache: pnpm
+
+         - run: pnpm install --frozen-lockfile
+
+         - name: Check new migrations for expand/contract safety
+           run: pnpm exec ts-node --transpile-only scripts/check-migrations.ts --base "origin/main"
