@@ -1,0 +1,874 @@
+name: Publish tested bundle draft
+on:
+  push:
+    branches:
+      - transfer/bundle-1536
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Apply reviewed patch to upstream base and publish draft branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch https://github.com/accesslayerorg/accesslayer-server.git main
+          git checkout -b feat/key-bundles-1536 358f7cdd8d8191cd495e0b03c0dbea87a11ca80c
+          git config user.name justkiki1
+          git config user.email 196842849+justkiki1@users.noreply.github.com
+          cat > /tmp/bundle-1536.patch <<'BUNDLE_1536_PATCH'
+          From 41c7685890954a77c1128e25884c3a0ff43e174a Mon Sep 17 00:00:00 2001
+          From: justkiki1 <196842849+justkiki1@users.noreply.github.com>
+          Date: Mon, 21 Dec 2026 08:27:45 +0100
+          Subject: [PATCH] feat: add atomic key bundle endpoints (draft)
+          
+          ---
+           prisma/schema/key-bundle.prisma               |  15 +
+           .../migration.sql                             |  15 +
+           src/jobs/bundle-expiry.job.ts                 |  32 ++
+           src/modules/bundles/README.md                 |  38 +++
+           src/modules/bundles/bundle-settlement.test.ts | 125 ++++++++
+           src/modules/bundles/bundle-settlement.ts      | 108 +++++++
+           src/modules/bundles/bundle.routes.ts          |  76 +++++
+           src/modules/bundles/bundle.schemas.ts         |  21 ++
+           src/modules/bundles/bundle.service.ts         | 287 ++++++++++++++++++
+           src/modules/index.ts                          |   2 +
+           src/server.ts                                 |   3 +
+           11 files changed, 722 insertions(+)
+           create mode 100644 prisma/schema/key-bundle.prisma
+           create mode 100644 prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
+           create mode 100644 src/jobs/bundle-expiry.job.ts
+           create mode 100644 src/modules/bundles/README.md
+           create mode 100644 src/modules/bundles/bundle-settlement.test.ts
+           create mode 100644 src/modules/bundles/bundle-settlement.ts
+           create mode 100644 src/modules/bundles/bundle.routes.ts
+           create mode 100644 src/modules/bundles/bundle.schemas.ts
+           create mode 100644 src/modules/bundles/bundle.service.ts
+          
+          diff --git a/prisma/schema/key-bundle.prisma b/prisma/schema/key-bundle.prisma
+          new file mode 100644
+          index 0000000..7bfa349
+          --- /dev/null
+          +++ b/prisma/schema/key-bundle.prisma
+          @@ -0,0 +1,15 @@
+          +// Off-chain bundle offer and its single atomic settlement transaction.
+          +model KeyBundle {
+          +  id           String   @id @default(cuid())
+          +  keyIds       String[]
+          +  creatorWallet String
+          +  discountBps  Int
+          +  expiryAt     DateTime
+          +  status       String   @default("active")
+          +  buyerWallet  String?
+          +  txHash       String?  @unique
+          +  purchasedAt  DateTime?
+          +  createdAt    DateTime @default(now())
+          +
+          +  @@index([status, expiryAt])
+          +}
+          diff --git a/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql b/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
+          new file mode 100644
+          index 0000000..4781eac
+          --- /dev/null
+          +++ b/prisma/schema/migrations/20261221090000_add_key_bundles/migration.sql
+          @@ -0,0 +1,15 @@
+          +CREATE TABLE "KeyBundle" (
+          +    "id" TEXT NOT NULL,
+          +    "keyIds" TEXT[] NOT NULL,
+          +    "creatorWallet" TEXT NOT NULL,
+          +    "discountBps" INTEGER NOT NULL CHECK ("discountBps" BETWEEN 0 AND 10000),
+          +    "expiryAt" TIMESTAMP(3) NOT NULL,
+          +    "status" TEXT NOT NULL DEFAULT 'active' CHECK ("status" IN ('active', 'purchasing', 'purchased', 'expired')),
+          +    "buyerWallet" TEXT,
+          +    "txHash" TEXT,
+          +    "purchasedAt" TIMESTAMP(3),
+          +    "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          +    CONSTRAINT "KeyBundle_pkey" PRIMARY KEY ("id")
+          +);
+          +CREATE UNIQUE INDEX "KeyBundle_txHash_key" ON "KeyBundle"("txHash");
+          +CREATE INDEX "KeyBundle_status_expiryAt_idx" ON "KeyBundle"("status", "expiryAt");
+          diff --git a/src/jobs/bundle-expiry.job.ts b/src/jobs/bundle-expiry.job.ts
+          new file mode 100644
+          index 0000000..1d4daf3
+          --- /dev/null
+          +++ b/src/jobs/bundle-expiry.job.ts
+          @@ -0,0 +1,32 @@
+          +import {
+          +   expireBundles,
+          +   reconcileBundles,
+          +} from '../modules/bundles/bundle.service';
+          +import { logger } from '../utils/logger.utils';
+          +
+          +let timer: NodeJS.Timeout | undefined;
+          +let busy = false;
+          +async function tick() {
+          +   if (busy) return;
+          +   busy = true;
+          +   try {
+          +      await expireBundles();
+          +      await reconcileBundles();
+          +   } catch (err) {
+          +      logger.error({ err }, 'Bundle maintenance failed');
+          +   } finally {
+          +      busy = false;
+          +   }
+          +}
+          +
+          +export function startBundleExpiryJob() {
+          +   if (timer) return;
+          +   void tick();
+          +   timer = setInterval(() => void tick(), 60_000);
+          +   timer.unref();
+          +}
+          +
+          +export function stopBundleExpiryJob() {
+          +   if (timer) clearInterval(timer);
+          +   timer = undefined;
+          +}
+          diff --git a/src/modules/bundles/README.md b/src/modules/bundles/README.md
+          new file mode 100644
+          index 0000000..097bebc
+          --- /dev/null
+          +++ b/src/modules/bundles/README.md
+          @@ -0,0 +1,38 @@
+          +# Key bundle endpoints (draft for #1536)
+          +
+          +The server now models a bundle offer separately from indexed BundleTrade history.
+          +One key per creator, 2–10 unique creator-profile IDs, are included in each
+          +bundle. The current GET quote is indicative, uses the existing key pricing
+          +service, and applies discounts to integer stroops per leg, rounding the
+          +discount down.
+          +
+          +- POST /api/v1/bundles: authenticated creation with `key_ids`,
+          +  `discount_bps` and ISO `expiry_at`.
+          +- GET /api/v1/bundles/:id: read the bundle and its indicative quote.
+          +- POST /api/v1/bundles/:id/purchase: authenticated, with
+          +  `transaction_xdr` containing one signed `bundle_buy` invocation.
+          +  Transaction expiry may not exceed bundle expiry. The buyer, ordered keys,
+          +  amounts, contract and maximum prices are verified before submission.
+          +
+          +The pinned contract revision in contracts-revision.txt implements atomic
+          +`bundle_buy(buyer, items)` with per-leg maximum prices. It has no arbitrary
+          +discount argument or bundle-discount funding mechanism. The endpoint therefore
+          +returns BundleDiscountUnsupported for nonzero discounts; it does not pretend
+          +to settle discounted keys or change indexed holdings off-chain. Maintainer
+          +agreement on an on-chain discount/funding mechanism is required before this
+          +draft is ready to merge. Indicative quotes may also differ from the actual
+          +contract prices (including fees and auctions); mismatches fail the signed
+          +price ceilings instead of silently overcharging.
+          +
+          +The intermediate purchasing state prevents concurrent submissions to the
+          +same bundle. Confirmed success marks purchased. A confirmed FAILED RPC result
+          +permits reopening before expiry, because the entire invocation reverted.
+          +Ambiguous transport failures remain purchasing, for periodic reconciliation
+          +against the chain; they never permit another potentially duplicate purchase.
+          +An operator recovery policy for transactions that are never observed is still
+          +needed. The current draft accepts directly buyer-signed transactions only,
+          +not fee-bump or multisig authorization flows.
+          +
+          +The local tests cover exact discount arithmetic, schema validation, and
+          +tampered signed envelopes. Database-backed route integration and live
+          +settlement tests remain required before review/merge.
+          diff --git a/src/modules/bundles/bundle-settlement.test.ts b/src/modules/bundles/bundle-settlement.test.ts
+          new file mode 100644
+          index 0000000..76c5363
+          --- /dev/null
+          +++ b/src/modules/bundles/bundle-settlement.test.ts
+          @@ -0,0 +1,125 @@
+          +import {
+          +   Account,
+          +   Address,
+          +   Contract,
+          +   Keypair,
+          +   Networks,
+          +   TransactionBuilder,
+          +   nativeToScVal,
+          +   xdr,
+          +} from '@stellar/stellar-base';
+          +import { discountedPrice, inspectBundleEnvelope } from './bundle-settlement';
+          +import { createBundleSchema } from './bundle.schemas';
+          +
+          +const buyer = Keypair.random();
+          +const creators = [Keypair.random(), Keypair.random()];
+          +// Build a valid contract address from arbitrary contract bytes, not a wallet.
+          +const contract = new Contract(Address.contract(Buffer.alloc(32, 2)).toString());
+          +const now = new Date('2026-12-21T00:00:00Z');
+          +const expiry = new Date('2026-12-21T00:10:00Z');
+          +const legs = creators.map(creator => ({
+          +   creatorAddress: creator.publicKey(),
+          +   maximum: 1000n,
+          +}));
+          +
+          +function transaction(
+          +   options: {
+          +      amount?: number;
+          +      cap?: bigint;
+          +      functionName?: string;
+          +      expiry?: number;
+          +      signer?: Keypair;
+          +      reverse?: boolean;
+          +   } = {}
+          +) {
+          +   const items = (options.reverse ? [...creators].reverse() : creators).map(
+          +      creator =>
+          +         xdr.ScVal.scvMap([
+          +            new xdr.ScMapEntry({
+          +               key: xdr.ScVal.scvSymbol('amount'),
+          +               val: nativeToScVal(options.amount ?? 1, { type: 'u32' }),
+          +            }),
+          +            new xdr.ScMapEntry({
+          +               key: xdr.ScVal.scvSymbol('key_id'),
+          +               val: Address.fromString(creator.publicKey()).toScVal(),
+          +            }),
+          +            new xdr.ScMapEntry({
+          +               key: xdr.ScVal.scvSymbol('max_price'),
+          +               val: nativeToScVal(options.cap ?? 1000n, { type: 'i128' }),
+          +            }),
+          +         ])
+          +   );
+          +   const tx = new TransactionBuilder(new Account(buyer.publicKey(), '0'), {
+          +      fee: '100',
+          +      networkPassphrase: Networks.TESTNET,
+          +      timebounds: {
+          +         minTime: 0,
+          +         maxTime: options.expiry ?? Math.floor(expiry.getTime() / 1000),
+          +      },
+          +   })
+          +      .addOperation(
+          +         contract.call(
+          +            options.functionName ?? 'bundle_buy',
+          +            Address.fromString(buyer.publicKey()).toScVal(),
+          +            xdr.ScVal.scvVec(items)
+          +         )
+          +      )
+          +      .build();
+          +   tx.sign(options.signer ?? buyer);
+          +   return tx;
+          +}
+          +
+          +function inspect(tx: ReturnType<typeof transaction>) {
+          +   return inspectBundleEnvelope(
+          +      tx.toXDR(),
+          +      Networks.TESTNET,
+          +      contract.contractId(),
+          +      buyer.publicKey(),
+          +      legs,
+          +      expiry,
+          +      now
+          +   );
+          +}
+          +
+          +describe('bundle settlement boundary', () => {
+          +   test('discounts use exact integer stroops', () => {
+          +      expect(discountedPrice(10001n, 1000)).toBe(9001n);
+          +      expect(discountedPrice(10001n, 0)).toBe(10001n);
+          +      expect(discountedPrice(10001n, 10_000)).toBe(0n);
+          +      expect(() => discountedPrice(10n, 10_001)).toThrow();
+          +   });
+          +   test('rejects duplicate or too many keys', () => {
+          +      const body = {
+          +         key_ids: ['first', 'second'],
+          +         discount_bps: 500,
+          +         expiry_at: expiry.toISOString(),
+          +      };
+          +      expect(createBundleSchema.safeParse(body).success).toBe(true);
+          +      expect(
+          +         createBundleSchema.safeParse({ ...body, key_ids: ['first', 'first'] })
+          +            .success
+          +      ).toBe(false);
+          +      expect(
+          +         createBundleSchema.safeParse({
+          +            ...body,
+          +            key_ids: Array.from({ length: 11 }, (_, i) => String(i)),
+          +         }).success
+          +      ).toBe(false);
+          +   });
+          +   test('accepts a single signed invocation that matches every leg', () => {
+          +      const tx = transaction();
+          +      expect(inspect(tx)).toBe(tx.hash().toString('hex'));
+          +   });
+          +   test.each([
+          +      { amount: 2 },
+          +      { cap: 1001n },
+          +      { cap: -1n },
+          +      { reverse: true },
+          +      { functionName: 'buy_keys' },
+          +      { expiry: 0 },
+          +      { expiry: Math.floor(expiry.getTime() / 1000) + 1 },
+          +      { signer: Keypair.random() },
+          +   ])('rejects tampering with signed settlement: %o', options => {
+          +      expect(() => inspect(transaction(options))).toThrow();
+          +   });
+          +});
+          diff --git a/src/modules/bundles/bundle-settlement.ts b/src/modules/bundles/bundle-settlement.ts
+          new file mode 100644
+          index 0000000..b131f59
+          --- /dev/null
+          +++ b/src/modules/bundles/bundle-settlement.ts
+          @@ -0,0 +1,108 @@
+          +import {
+          +   Address,
+          +   Keypair,
+          +   TransactionBuilder,
+          +   xdr,
+          +} from '@stellar/stellar-base';
+          +
+          +export interface BundleLeg {
+          +   creatorAddress: string;
+          +   maximum: bigint;
+          +}
+          +
+          +/** Prices use integer stroops and a per-leg, round-down discount. */
+          +export function discountedPrice(price: bigint, bps: number): bigint {
+          +   if (price < 0n || !Number.isInteger(bps) || bps < 0 || bps > 10_000) {
+          +      throw new Error('Invalid price or discount');
+          +   }
+          +   return price - (price * BigInt(bps)) / 10_000n;
+          +}
+          +
+          +/** Never accept a caller-controlled operation, buyer, leg count, or price. */
+          +export function inspectBundleEnvelope(
+          +   envelopeXdr: string,
+          +   network: string,
+          +   contractId: string,
+          +   buyer: string,
+          +   legs: BundleLeg[],
+          +   expiry: Date,
+          +   now: Date
+          +): string {
+          +   const tx = TransactionBuilder.fromXDR(envelopeXdr, network);
+          +   if (
+          +      'innerTransaction' in tx ||
+          +      tx.source !== buyer ||
+          +      tx.operations.length !== 1
+          +   ) {
+          +      throw new Error('Expected one buyer-sourced transaction');
+          +   }
+          +   const hash = tx.hash();
+          +   if (
+          +      !tx.signatures.some(signature =>
+          +         Keypair.fromPublicKey(buyer).verify(hash, signature.signature())
+          +      )
+          +   ) {
+          +      throw new Error('Buyer signature required');
+          +   }
+          +   const maxTime = Number(tx.timeBounds?.maxTime);
+          +   if (
+          +      !Number.isSafeInteger(maxTime) ||
+          +      maxTime <= now.getTime() / 1000 ||
+          +      maxTime > Math.floor(expiry.getTime() / 1000)
+          +   ) {
+          +      throw new Error('Transaction must expire no later than the bundle');
+          +   }
+          +   const op = tx.operations[0];
+          +   if (
+          +      op.type !== 'invokeHostFunction' ||
+          +      op.func.switch().name !== 'hostFunctionTypeInvokeContract' ||
+          +      (op.source && op.source !== buyer)
+          +   ) {
+          +      throw new Error('Expected one contract invocation');
+          +   }
+          +   const invoke = op.func.invokeContract();
+          +   if (
+          +      Address.fromScAddress(invoke.contractAddress()).toString() !==
+          +         contractId ||
+          +      invoke.functionName().toString() !== 'bundle_buy'
+          +   ) {
+          +      throw new Error('Wrong bundle contract or function');
+          +   }
+          +   const args = invoke.args();
+          +   if (
+          +      args.length !== 2 ||
+          +      Address.fromScVal(args[0]).toString() !== buyer ||
+          +      args[1].switch() !== xdr.ScValType.scvVec()
+          +   ) {
+          +      throw new Error('Wrong bundle arguments');
+          +   }
+          +   const items = args[1].vec() ?? [];
+          +   if (items.length !== legs.length) throw new Error('Wrong bundle leg count');
+          +   for (let i = 0; i < legs.length; i++) {
+          +      const fields = items[i].map() ?? [];
+          +      const field = new Map(
+          +         fields.map(entry => [entry.key().sym().toString(), entry.val()])
+          +      );
+          +      const key = field.get('key_id');
+          +      const amount = field.get('amount');
+          +      const max = field.get('max_price');
+          +      if (
+          +         fields.length !== 3 ||
+          +         !key ||
+          +         !amount ||
+          +         !max ||
+          +         Address.fromScVal(key).toString() !== legs[i].creatorAddress ||
+          +         amount.switch() !== xdr.ScValType.scvU32() ||
+          +         amount.u32() !== 1 ||
+          +         max.switch() !== xdr.ScValType.scvI128()
+          +      ) {
+          +         throw new Error('Wrong bundle leg');
+          +      }
+          +      const value = max.i128();
+          +      const cap =
+          +         (BigInt(value.hi().toString()) << 64n) + BigInt(value.lo().toString());
+          +      if (cap <= 0n || cap > legs[i].maximum)
+          +         throw new Error('Invalid bundle leg price ceiling');
+          +   }
+          +   return hash.toString('hex');
+          +}
+          diff --git a/src/modules/bundles/bundle.routes.ts b/src/modules/bundles/bundle.routes.ts
+          new file mode 100644
+          index 0000000..0098413
+          --- /dev/null
+          +++ b/src/modules/bundles/bundle.routes.ts
+          @@ -0,0 +1,76 @@
+          +import { Router, Response, NextFunction } from 'express';
+          +import { requireJwtAuth } from '../../middlewares/jwt-auth.middleware';
+          +import { requireDisclosure } from '../../middlewares/require-disclosure.middleware';
+          +import {
+          +   sendSuccess,
+          +   sendValidationError,
+          +   zodIssuesToDetails,
+          +} from '../../utils/api-response.utils';
+          +import { createBundleSchema, purchaseBundleSchema } from './bundle.schemas';
+          +import {
+          +   BundleError,
+          +   createBundle,
+          +   purchaseBundle,
+          +   readBundle,
+          +} from './bundle.service';
+          +
+          +const router = Router();
+          +function handleError(error: unknown, res: Response, next: NextFunction) {
+          +   if (error instanceof BundleError) {
+          +      res.status(error.status).json({
+          +         success: false,
+          +         error: { code: error.code, message: error.message },
+          +      });
+          +   } else next(error);
+          +}
+          +
+          +router.post('/', requireJwtAuth, async (req, res, next) => {
+          +   const parsed = createBundleSchema.safeParse(req.body);
+          +   if (!parsed.success)
+          +      return sendValidationError(
+          +         res,
+          +         'Invalid bundle',
+          +         zodIssuesToDetails(parsed.error.issues)
+          +      );
+          +   try {
+          +      sendSuccess(res, await createBundle(parsed.data, req.user!.wallet), 201);
+          +   } catch (error) {
+          +      handleError(error, res, next);
+          +   }
+          +});
+          +router.get('/:id', async (req, res, next) => {
+          +   try {
+          +      sendSuccess(res, await readBundle(req.params.id));
+          +   } catch (error) {
+          +      handleError(error, res, next);
+          +   }
+          +});
+          +router.post(
+          +   '/:id/purchase',
+          +   requireJwtAuth,
+          +   requireDisclosure(),
+          +   async (req, res, next) => {
+          +      if (typeof req.params.id !== 'string') {
+          +         return sendValidationError(res, 'Invalid bundle ID');
+          +      }
+          +      const parsed = purchaseBundleSchema.safeParse(req.body);
+          +      if (!parsed.success)
+          +         return sendValidationError(
+          +            res,
+          +            'Invalid purchase',
+          +            zodIssuesToDetails(parsed.error.issues)
+          +         );
+          +      try {
+          +         const result = await purchaseBundle(
+          +            req.params.id,
+          +            req.user!.wallet,
+          +            parsed.data.transaction_xdr
+          +         );
+          +         sendSuccess(res, result, result.status === 'purchasing' ? 202 : 200);
+          +      } catch (error) {
+          +         handleError(error, res, next);
+          +      }
+          +   }
+          +);
+          +
+          +export default router;
+          diff --git a/src/modules/bundles/bundle.schemas.ts b/src/modules/bundles/bundle.schemas.ts
+          new file mode 100644
+          index 0000000..a07a5f6
+          --- /dev/null
+          +++ b/src/modules/bundles/bundle.schemas.ts
+          @@ -0,0 +1,21 @@
+          +import { z } from 'zod';
+          +
+          +export const createBundleSchema = z.object({
+          +   key_ids: z
+          +      .array(z.string().min(1).max(128))
+          +      .min(2)
+          +      .max(10)
+          +      .refine(
+          +         ids => new Set(ids).size === ids.length,
+          +         'Duplicate key IDs are not allowed'
+          +      ),
+          +   discount_bps: z.number().int().min(0).max(10_000),
+          +   expiry_at: z
+          +      .string()
+          +      .datetime({ offset: true })
+          +      .transform(value => new Date(value)),
+          +});
+          +
+          +export const purchaseBundleSchema = z.object({
+          +   transaction_xdr: z.string().min(1).max(100_000),
+          +});
+          diff --git a/src/modules/bundles/bundle.service.ts b/src/modules/bundles/bundle.service.ts
+          new file mode 100644
+          index 0000000..7551bb6
+          --- /dev/null
+          +++ b/src/modules/bundles/bundle.service.ts
+          @@ -0,0 +1,287 @@
+          +import type { KeyBundle } from '@prisma/client';
+          +import { Networks } from '@stellar/stellar-base';
+          +import { prisma } from '../../utils/prisma.utils';
+          +import { envConfig } from '../../config';
+          +import { getTransaction } from '../../clients/soroban.client';
+          +import {
+          +   assertKeysNotPaused,
+          +   assertPlatformNotPaused,
+          +} from '../../middlewares/platform-pause.middleware';
+          +import { assertPositionNotFrozen } from '../keys/key-freeze.service';
+          +import { assertWalletNotSuspended } from '../indexer/flash-loan-guard-indexer.service';
+          +import { resolveCreatorKeyChainRef } from '../keys/creator-keys-contract';
+          +import { getKeyPrice } from '../keys/key-price.service';
+          +import { submitContractCall } from '../contracts/contract.service';
+          +import { discountedPrice, inspectBundleEnvelope } from './bundle-settlement';
+          +
+          +export class BundleError extends Error {
+          +   constructor(
+          +      public status: number,
+          +      public code: string,
+          +      message: string
+          +   ) {
+          +      super(message);
+          +   }
+          +}
+          +
+          +async function loadLegs(ids: string[], bps: number) {
+          +   await assertPlatformNotPaused();
+          +   await assertKeysNotPaused(ids);
+          +   const profiles = await prisma.creatorProfile.findMany({
+          +      where: { id: { in: ids } },
+          +      include: {
+          +         user: { select: { stellarWallet: { select: { address: true } } } },
+          +      },
+          +   });
+          +   const legs = await Promise.all(
+          +      ids.map(async id => {
+          +         const key = profiles.find(profile => profile.id === id);
+          +         if (
+          +            !key ||
+          +            key.status !== 'Active' ||
+          +            key.tradingPaused ||
+          +            key.deprecatedAt ||
+          +            (key.supplyCap !== null && key.circulatingSupply.gte(key.supplyCap))
+          +         ) {
+          +            throw new BundleError(
+          +               400,
+          +               'BundleKeyUnavailable',
+          +               'Inactive or untradeable key: ' + id
+          +            );
+          +         }
+          +         const ref = await resolveCreatorKeyChainRef(
+          +            id,
+          +            key.user.stellarWallet?.address
+          +         );
+          +         if (!ref || ref.contractId !== envConfig.CREATOR_KEYS_CONTRACT_ID) {
+          +            throw new BundleError(
+          +               400,
+          +               'BundleKeyUnavailable',
+          +               'Key is not on the shared creator-keys contract: ' + id
+          +            );
+          +         }
+          +         const original = BigInt((await getKeyPrice(id, 1)).buy.totalCost);
+          +         return {
+          +            key_id: id,
+          +            creatorAddress: ref.creatorAddress,
+          +            original_price: original.toString(),
+          +            discounted_price: discountedPrice(original, bps).toString(),
+          +         };
+          +      })
+          +   );
+          +   if (new Set(legs.map(leg => leg.creatorAddress)).size !== legs.length) {
+          +      throw new BundleError(
+          +         400,
+          +         'BundleKeyUnavailable',
+          +         'Duplicate on-chain key'
+          +      );
+          +   }
+          +   return legs;
+          +}
+          +
+          +async function format(bundle: KeyBundle) {
+          +   const legs = await loadLegs(bundle.keyIds, bundle.discountBps);
+          +   return {
+          +      id: bundle.id,
+          +      key_ids: bundle.keyIds,
+          +      discount_bps: bundle.discountBps,
+          +      expiry_at: bundle.expiryAt,
+          +      status: bundle.status,
+          +      tx_hash: bundle.txHash,
+          +      items: legs,
+          +      total: legs
+          +         .reduce((sum, leg) => sum + BigInt(leg.discounted_price), 0n)
+          +         .toString(),
+          +      // Quotes are indicative and cannot alter on-chain settlement.
+          +      discount_supported: bundle.discountBps === 0,
+          +   };
+          +}
+          +
+          +export async function expireBundles(now = new Date()) {
+          +   return prisma.keyBundle.updateMany({
+          +      where: { status: 'active', expiryAt: { lte: now } },
+          +      data: { status: 'expired' },
+          +   });
+          +}
+          +
+          +async function getBundle(id: string) {
+          +   await prisma.keyBundle.updateMany({
+          +      where: { id, status: 'active', expiryAt: { lte: new Date() } },
+          +      data: { status: 'expired' },
+          +   });
+          +   const bundle = await prisma.keyBundle.findUnique({ where: { id } });
+          +   if (!bundle)
+          +      throw new BundleError(404, 'BundleNotFound', 'Bundle not found');
+          +   return bundle;
+          +}
+          +
+          +export async function createBundle(
+          +   input: { key_ids: string[]; discount_bps: number; expiry_at: Date },
+          +   creatorWallet: string
+          +) {
+          +   if (input.expiry_at <= new Date())
+          +      throw new BundleError(
+          +         400,
+          +         'BundleExpired',
+          +         'Expiry must be in the future'
+          +      );
+          +   const legs = await loadLegs(input.key_ids, input.discount_bps);
+          +   if (input.expiry_at <= new Date())
+          +      throw new BundleError(
+          +         400,
+          +         'BundleExpired',
+          +         'Expiry must be in the future'
+          +      );
+          +   const bundle = await prisma.keyBundle.create({
+          +      data: {
+          +         keyIds: input.key_ids,
+          +         discountBps: input.discount_bps,
+          +         expiryAt: input.expiry_at,
+          +         creatorWallet,
+          +      },
+          +   });
+          +   return {
+          +      id: bundle.id,
+          +      key_ids: bundle.keyIds,
+          +      discount_bps: bundle.discountBps,
+          +      expiry_at: bundle.expiryAt,
+          +      status: bundle.status,
+          +      items: legs,
+          +      total: legs
+          +         .reduce((sum, leg) => sum + BigInt(leg.discounted_price), 0n)
+          +         .toString(),
+          +      discount_supported: bundle.discountBps === 0,
+          +   };
+          +}
+          +
+          +export async function readBundle(id: string) {
+          +   return format(await getBundle(id));
+          +}
+          +
+          +/** A confirmed FAILED RPC result, unlike a timeout, proves all legs reverted. */
+          +async function reconcile(bundle: KeyBundle) {
+          +   if (!bundle.txHash || bundle.status !== 'purchasing') return;
+          +   const tx = await getTransaction(bundle.txHash);
+          +   if (tx.status === 'SUCCESS' || tx.status === 'FAILED') {
+          +      await prisma.keyBundle.updateMany({
+          +         where: { id: bundle.id, status: 'purchasing', txHash: bundle.txHash },
+          +         data:
+          +            tx.status === 'SUCCESS'
+          +               ? { status: 'purchased', purchasedAt: new Date() }
+          +               : {
+          +                    status:
+          +                       bundle.expiryAt <= new Date() ? 'expired' : 'active',
+          +                    txHash: null,
+          +                    buyerWallet: null,
+          +                 },
+          +      });
+          +   }
+          +}
+          +
+          +export async function reconcileBundles() {
+          +   const pending = await prisma.keyBundle.findMany({
+          +      where: { status: 'purchasing' },
+          +      take: 100,
+          +      orderBy: { createdAt: 'asc' },
+          +   });
+          +   await Promise.allSettled(pending.map(reconcile));
+          +}
+          +
+          +export async function purchaseBundle(
+          +   id: string,
+          +   buyer: string,
+          +   transactionXdr: string
+          +) {
+          +   const bundle = await getBundle(id);
+          +   if (bundle.status === 'expired')
+          +      throw new BundleError(410, 'BundleExpired', 'Bundle has expired');
+          +   if (bundle.status !== 'active')
+          +      throw new BundleError(409, 'BundleUnavailable', 'Bundle is not active');
+          +   if (bundle.discountBps !== 0) {
+          +      throw new BundleError(
+          +         501,
+          +         'BundleDiscountUnsupported',
+          +         'The deployed atomic bundle contract does not support arbitrary discounts'
+          +      );
+          +   }
+          +   await assertWalletNotSuspended(buyer);
+          +   const legs = await loadLegs(bundle.keyIds, 0);
+          +   await Promise.all(
+          +      bundle.keyIds.map(key => assertPositionNotFrozen(buyer, key))
+          +   );
+          +   const contractId = envConfig.CREATOR_KEYS_CONTRACT_ID;
+          +   if (!contractId)
+          +      throw new BundleError(
+          +         503,
+          +         'BundleContractUnavailable',
+          +         'Bundle contract not configured'
+          +      );
+          +   let hash: string;
+          +   try {
+          +      hash = inspectBundleEnvelope(
+          +         transactionXdr,
+          +         envConfig.STELLAR_NETWORK === 'mainnet'
+          +            ? Networks.PUBLIC
+          +            : Networks.TESTNET,
+          +         contractId,
+          +         buyer,
+          +         legs.map(leg => ({
+          +            creatorAddress: leg.creatorAddress,
+          +            maximum: BigInt(leg.discounted_price),
+          +         })),
+          +         bundle.expiryAt,
+          +         new Date()
+          +      );
+          +   } catch {
+          +      throw new BundleError(
+          +         400,
+          +         'BundleInvalidTransaction',
+          +         'Transaction does not match the bundle or its price/expiry limits'
+          +      );
+          +   }
+          +   // A unique hash and a conditional state transition prevent reusing the
+          +   // same settlement or racing two buyers through this endpoint.
+          +   const existing = await getTransaction(hash);
+          +   if (existing.status !== 'NOT_FOUND')
+          +      throw new BundleError(
+          +         409,
+          +         'BundleTransactionUsed',
+          +         'Transaction already submitted'
+          +      );
+          +   const reserved = await prisma.keyBundle.updateMany({
+          +      where: { id, status: 'active', expiryAt: { gt: new Date() } },
+          +      data: { status: 'purchasing', txHash: hash, buyerWallet: buyer },
+          +   });
+          +   if (reserved.count !== 1)
+          +      throw new BundleError(
+          +         409,
+          +         'BundleUnavailable',
+          +         'Bundle is no longer active'
+          +      );
+          +   // Never submit separate leg transactions, and never mutate indexed holdings
+          +   // here. A lost RPC response is ambiguous: retain purchasing and reconcile.
+          +   try {
+          +      const outcome = await submitContractCall(
+          +         { operation: 'buy', submitterWallet: buyer, transactionXdr },
+          +         {}
+          +      );
+          +      if (outcome.status === 'CONFIRMED' && outcome.txHash === hash) {
+          +         await prisma.keyBundle.updateMany({
+          +            where: { id, status: 'purchasing', txHash: hash },
+          +            data: { status: 'purchased', purchasedAt: new Date() },
+          +         });
+          +      } else {
+          +         await reconcile({ ...bundle, status: 'purchasing', txHash: hash });
+          +      }
+          +   } catch {
+          +      // Retain the reservation until chain reconciliation establishes the result.
+          +   }
+          +   const updated = await prisma.keyBundle.findUniqueOrThrow({ where: { id } });
+          +   if (updated.status !== 'purchased' && updated.status !== 'purchasing')
+          +      throw new BundleError(
+          +         409,
+          +         'BundleSettlementFailed',
+          +         'Atomic purchase reverted'
+          +      );
+          +   return { id, status: updated.status, tx_hash: hash };
+          +}
+          diff --git a/src/modules/index.ts b/src/modules/index.ts
+          index 891d455..e0ed668 100644
+          --- a/src/modules/index.ts
+          +++ b/src/modules/index.ts
+          @@ -1,3 +1,4 @@
+          +import bundleRouter from './bundles/bundle.routes';
+           import { giftRouter } from './gifts/gift.routes';
+           import campaignsRouter from './campaigns/campaigns.routes';
+           import { protocolPolRouter, keyBackstopsRouter } from './pol/pol.routes';
+          @@ -334,6 +335,7 @@ router.use('/broadcasts', routeBodySizeLimit('default'), broadcastPublicRouter);
+           router.use(CREATORS_BASE, routeBodySizeLimit('creators'), broadcastCreatorRouter);
+           
+           // Key gift records with on-chain verification (#1225).
+          +router.use('/bundles', routeBodySizeLimit('default'), bundleRouter);
+           router.use('/', routeBodySizeLimit('default'), giftRouter);
+           
+           export default router;
+          diff --git a/src/server.ts b/src/server.ts
+          index b5773d0..01aafe0 100644
+          --- a/src/server.ts
+          +++ b/src/server.ts
+          @@ -1,3 +1,4 @@
+          +import { startBundleExpiryJob, stopBundleExpiryJob } from './jobs/bundle-expiry.job';
+           /// <reference types="node" />
+           import app from './app';
+           
+          @@ -203,6 +204,7 @@ async function startServer() {
+                 startAccountLifecycleWorker();
+                 startPartitionManagerWorker();
+                 startCampaignCronJobs();
+          +      startBundleExpiryJob();
+                 startAnnouncementPublisherWorker();
+                 startLpRewardAccrualJob();
+                 startRefreshKeyMetricsJob();
+          @@ -259,6 +261,7 @@ function createGracefulShutdownHandler(server: ReturnType<typeof app.listen>) {
+                 stopAccountLifecycleWorker();
+                 stopPartitionManagerWorker();
+                 stopCampaignCronJobs();
+          +      stopBundleExpiryJob();
+                 stopAnnouncementPublisherWorker();
+                 stopLpRewardAccrualJob();
+                 stopRefreshKeyMetricsJob();
+          -- 
+          2.56.1
+          
+          BUNDLE_1536_PATCH
+          git am /tmp/bundle-1536.patch
+          git diff HEAD^ HEAD --check
+          git log -1 --format=fuller
+          git push origin HEAD:refs/heads/feat/key-bundles-1536
